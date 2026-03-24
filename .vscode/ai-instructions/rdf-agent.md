@@ -11,18 +11,17 @@ Branches & commits
 
 Core tasks
 - Author and validate OWL/SKOS in `rdf/core/**` and datasets in `rdf/datasets/**`.
-- Keep `rdf/index.html` and `rdf/docs/**` (pyLODE, Ontospy, WebVOWL) current.
+- Keep `rdf/index.html` and `rdf/docs/**` (pyLODE, Ontospy) current.
 - Maintain tooling (`scripts/rdf/**`, `Makefile` RDF targets) with minimal changes outside RDF.
 
 Definition of done
 - `make rdf-validate` passes.
 - `make rdf-docs` produces/updates HTML docs.
-- `make rdf-webvowl` refreshes JSONs consumed by the viewer.
 - Leave a Handoff note in `handoffs/rdf.md`.
 
 Handoff (when pausing)
 - Use the template in `AGENTS.md` and append to `handoffs/rdf.md` with a timestamp.
 
-Assumptions
-- Static hosting (GitHub Pages). Self-host WebVOWL under `rdf/docs/webvowl/app/` and JSONs nearby.
+- Assumptions
+- Static hosting (GitHub Pages).
 - External ontologies live under `rdf/external/**` and should be clearly attributed.

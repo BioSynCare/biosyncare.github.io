@@ -10,7 +10,7 @@ Branches & commits
 - Use branches like `web/<topic>` and commit messages prefixed with `[web]`.
 
 Interfaces
-- Consume RDF docs and JSONs under `rdf/docs/**` (pyLODE, Ontospy, WebVOWL).
+- Consume RDF docs and JSONs under `rdf/docs/**` (pyLODE, Ontospy).
 - Consume Music outputs from `scripts/music/output/**` (JSON/CSV/audio). Do not rewrite Python; add a small loader/adapter in JS if needed.
 
 Definition of done

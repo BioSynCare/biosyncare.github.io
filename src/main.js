@@ -99,6 +99,10 @@ import {
   saveAudioPresetSnapshot,
   snapshotCurrentSessionPreset,
 } from './presets/firebase-adapter.js';
+import {
+  listChangeRingingPatterns,
+  DEFAULT_CHANGE_RINGING_OPTIONS,
+} from './core/change-ringing.js';
 
 // Maintain backward compatibility with legacy helpers
 const generateTrackId = (prefix) => generateId(prefix);
@@ -162,6 +166,145 @@ const sharedAudioDefaults = (() => {
   return map;
 })();
 
+const changeRingingPatterns = (() => {
+  try {
+    return listChangeRingingPatterns()
+      .map((pattern) => {
+        const stage = Number(pattern.stage ?? 0);
+        const rows = Number(pattern.rows ?? 0);
+        const searchText = [pattern.id, pattern.title, pattern.family, pattern.comment]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase();
+        return {
+          ...pattern,
+          stage,
+          rows,
+          searchText,
+        };
+      })
+      .sort((a, b) => {
+        if (a.stage !== b.stage) return a.stage - b.stage;
+        return (a.title || a.id || '').localeCompare(b.title || b.id || '');
+      });
+  } catch (error) {
+    console.warn('[ChangeRinging] Unable to load pattern catalog', error);
+    return [];
+  }
+})();
+
+const changeRingingPatternLookup = new Map(
+  changeRingingPatterns.map((pattern) => [pattern.id, pattern])
+);
+
+const defaultChangeRingingPatternId =
+  changeRingingPatterns.find((pattern) => pattern.stage >= 4)?.id ||
+  changeRingingPatterns[0]?.id ||
+  null;
+
+const changeRingingControlState = {
+  baseFreq: DEFAULT_CHANGE_RINGING_OPTIONS.baseFreq,
+  rowsPerMinute: 96,
+  waveform: 'sine',
+  gain: 0.22,
+  scale: DEFAULT_CHANGE_RINGING_OPTIONS.scale,
+  accentMode: 'rowLead',
+  accentGain: 1.3,
+  panSpread: 0.85,
+};
+
+const changeRingingBrowserState = {
+  search: '',
+  selectedId: defaultChangeRingingPatternId,
+};
+
+const CHANGE_RINGING_LIST_LIMIT = 160;
+
+const clampNumeric = (value, { min = -Infinity, max = Infinity, fallback = 0 } = {}) => {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  if (num < min) return min;
+  if (num > max) return max;
+  return num;
+};
+
+const estimateChangeRingingDurationSeconds = (pattern, rowsPerMinute) => {
+  if (!pattern || !Number.isFinite(rowsPerMinute) || rowsPerMinute <= 0) {
+    return null;
+  }
+  const minutes = pattern.rows > 0 ? pattern.rows / rowsPerMinute : 0;
+  return minutes > 0 ? minutes * 60 : null;
+};
+
+const formatDurationFromSeconds = (seconds) => {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '—';
+  if (seconds < 120) {
+    return `${seconds.toFixed(0)}s`;
+  }
+  const minutes = Math.floor(seconds / 60);
+  const remaining = Math.round(seconds % 60)
+    .toString()
+    .padStart(2, '0');
+  return `${minutes}m${remaining}s`;
+};
+
+const describeChangeRingingTrack = (pattern, params = {}) => {
+  if (!pattern) {
+    return 'Change-ringing bells';
+  }
+  const rowsPerMinute = Number(params.rowsPerMinute);
+  const baseFreq = Number(
+    params.baseFreq ?? changeRingingControlState.baseFreq
+  );
+  const tempoText =
+    Number.isFinite(rowsPerMinute) && rowsPerMinute > 0
+      ? `${rowsPerMinute.toFixed(0)} rows/min`
+      : 'default tempo';
+  const freqText = Number.isFinite(baseFreq) ? `${Math.round(baseFreq)} Hz` : 'adaptive pitch';
+  return `${pattern.title} • ${pattern.stage} bells • ${pattern.rows} rows • ${tempoText} • ${freqText}`;
+};
+
+const sanitizeChangeRingingOptions = (params = {}) => {
+  const normalized = { ...params };
+  const fallbackPattern =
+    params.patternId ||
+    changeRingingBrowserState.selectedId ||
+    defaultChangeRingingPatternId ||
+    changeRingingPatterns[0]?.id ||
+    'plain_changes_5';
+  normalized.patternId = fallbackPattern;
+  normalized.baseFreq = clampNumeric(
+    params.baseFreq ?? changeRingingControlState.baseFreq,
+    { min: 60, max: 1200, fallback: changeRingingControlState.baseFreq }
+  );
+  const rowsPerMinute = clampNumeric(
+    params.rowsPerMinute ?? changeRingingControlState.rowsPerMinute,
+    { min: 20, max: 240, fallback: changeRingingControlState.rowsPerMinute }
+  );
+  if (Number.isFinite(rowsPerMinute) && rowsPerMinute > 0) {
+    normalized.rowsPerMinute = rowsPerMinute;
+  } else {
+    delete normalized.rowsPerMinute;
+  }
+  normalized.waveform = params.waveform || changeRingingControlState.waveform;
+  normalized.scale = params.scale || changeRingingControlState.scale;
+  normalized.accentMode = params.accentMode || changeRingingControlState.accentMode;
+  normalized.accentGain = clampNumeric(
+    params.accentGain ?? changeRingingControlState.accentGain,
+    { min: 1, max: 2, fallback: changeRingingControlState.accentGain }
+  );
+  normalized.panSpread = clampNumeric(
+    params.panSpread ?? changeRingingControlState.panSpread,
+    { min: 0, max: 1, fallback: changeRingingControlState.panSpread }
+  );
+  normalized.gain = clampNumeric(params.gain ?? changeRingingControlState.gain, {
+    min: 0.05,
+    max: 0.65,
+    fallback: changeRingingControlState.gain,
+  });
+  return normalized;
+};
+
 const sessionTimers = new Set();
 
 const presetDebug = (...args) => {
@@ -176,18 +319,6 @@ const presetLibraryState = {
   sessions: [],
   filter: '',
   activeTab: 'audio',
-};
-let presetFilterArmed = false;
-
-const applyDefaultOwnerPresetFilter = () => {
-  if (presetFilterArmed) return false;
-  if ((presetLibraryState.filter || '').trim()) return false;
-  const user = authState.currentUser;
-  if (!user) return false;
-  presetLibraryState.filter = 'owner:me';
-  presetFilterArmed = true;
-  presetDebug('Preset filter auto-applied', { reason: 'owner_default' });
-  return true;
 };
 
 // Martigli/Breathing Controller - Global shared breathing oscillation
@@ -580,6 +711,39 @@ const martigliController = {
 
   notifyConfigChanged({ reset = false } = {}) {
     this._syncWorkletConfig({ reset });
+  },
+  changeRinging: {
+    label: 'Change-ringing bells',
+    description: 'Permutation bell towers sourced from the BSCLab musicStructures dataset.',
+    params: () => [],
+    start(params = {}) {
+      const options = sanitizeChangeRingingOptions(params);
+      const nodeId = audioEngine.playChangeRinging(options);
+      const pattern = changeRingingPatternLookup.get(options.patternId);
+      if (!nodeId) {
+        throw new Error('Change-ringing engine did not return a node id');
+      }
+      return {
+        nodeId,
+        parameters: { ...options },
+        detail: describeChangeRingingTrack(pattern, options),
+        meta: {
+          type: 'changeRinging',
+          patternId: options.patternId,
+          patternTitle: pattern?.title || options.patternId,
+          rows: pattern?.rows ?? null,
+          stage: pattern?.stage ?? null,
+        },
+      };
+    },
+    update() {
+      return false;
+    },
+    describe: (params = {}) =>
+      describeChangeRingingTrack(
+        changeRingingPatternLookup.get(params.patternId),
+        params
+      ),
   },
 };
 
@@ -2575,6 +2739,32 @@ const btnRefreshPresets = document.getElementById('btn-refresh-presets');
 const btnClearPresetFilter = document.getElementById('btn-clear-preset-filter');
 const btnSaveAudioPreset = document.getElementById('btn-save-audio-preset');
 const btnSaveSessionPreset = document.getElementById('btn-save-session-preset');
+const changeRingingPanelEl = document.getElementById('change-ringing-panel');
+const changeRingingSearchInput = document.getElementById('change-ringing-search');
+const changeRingingResultCountEl = document.getElementById('change-ringing-result-count');
+const changeRingingListEl = document.getElementById('change-ringing-list');
+const changeRingingSelectedTitle = document.getElementById('change-ringing-selected-title');
+const changeRingingDetailSubtitle = document.getElementById('change-ringing-detail-subtitle');
+const changeRingingFamilyEl = document.getElementById('change-ringing-family');
+const changeRingingStageEl = document.getElementById('change-ringing-stage');
+const changeRingingRowsEl = document.getElementById('change-ringing-rows');
+const changeRingingDurationEl = document.getElementById('change-ringing-duration');
+const changeRingingCommentEl = document.getElementById('change-ringing-comment');
+const changeRingingSelectionPill = document.getElementById('change-ringing-selection-pill');
+const changeRingingBaseFreqInput = document.getElementById('change-ringing-base-freq');
+const changeRingingBaseFreqValue = document.getElementById('change-ringing-base-freq-value');
+const changeRingingRpmInput = document.getElementById('change-ringing-rows-per-minute');
+const changeRingingRpmValue = document.getElementById('change-ringing-rpm-value');
+const changeRingingGainInput = document.getElementById('change-ringing-gain');
+const changeRingingGainValue = document.getElementById('change-ringing-gain-value');
+const changeRingingWaveformSelect = document.getElementById('change-ringing-waveform');
+const changeRingingScaleSelect = document.getElementById('change-ringing-scale');
+const changeRingingAccentModeSelect = document.getElementById('change-ringing-accent-mode');
+const changeRingingAccentGainInput = document.getElementById('change-ringing-accent-gain');
+const changeRingingAccentGainValue = document.getElementById('change-ringing-accent-gain-value');
+const changeRingingPanSpreadInput = document.getElementById('change-ringing-pan-spread');
+const changeRingingPanValue = document.getElementById('change-ringing-pan-value');
+const changeRingingPlayButton = document.getElementById('btn-play-change-ringing');
 
 const visualMenu = document.getElementById('visual-menu');
 const visualDescriptionEl = document.getElementById('visual-description');
@@ -2615,6 +2805,215 @@ panelToggleButtons.forEach((button) => {
     syncState(!collapsed);
   });
 });
+
+// Change-ringing browser helpers
+const getChangeRingingMatches = () => {
+  if (!changeRingingPatterns.length) return [];
+  const needle = (changeRingingBrowserState.search || '').trim().toLowerCase();
+  if (!needle) return changeRingingPatterns;
+  return changeRingingPatterns.filter((pattern) => pattern.searchText.includes(needle));
+};
+
+const renderChangeRingingList = () => {
+  if (!changeRingingListEl) return;
+  const matches = getChangeRingingMatches();
+  if (changeRingingResultCountEl) {
+    changeRingingResultCountEl.textContent = matches.length.toString();
+  }
+  changeRingingListEl.innerHTML = '';
+  if (!matches.length) {
+    const empty = document.createElement('p');
+    empty.className = 'change-ringing-empty';
+    empty.textContent = changeRingingPatterns.length
+      ? 'No patterns match your search.'
+      : 'Change-ringing data unavailable.';
+    changeRingingListEl.appendChild(empty);
+    return;
+  }
+  matches.slice(0, CHANGE_RINGING_LIST_LIMIT).forEach((pattern) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'change-ringing-item';
+    if (pattern.id === changeRingingBrowserState.selectedId) {
+      button.classList.add('active');
+    }
+    button.dataset.patternId = pattern.id;
+    button.setAttribute('role', 'option');
+    button.setAttribute(
+      'aria-selected',
+      pattern.id === changeRingingBrowserState.selectedId ? 'true' : 'false'
+    );
+    const title = document.createElement('h4');
+    title.textContent = pattern.title || pattern.id;
+    const meta = document.createElement('span');
+    meta.textContent = `${pattern.stage || '?'} bells • ${pattern.rows.toLocaleString()} rows`;
+    button.appendChild(title);
+    button.appendChild(meta);
+    changeRingingListEl.appendChild(button);
+  });
+};
+
+const renderChangeRingingDetails = () => {
+  if (!changeRingingSelectedTitle) return;
+  const pattern = changeRingingPatternLookup.get(changeRingingBrowserState.selectedId);
+  if (!pattern) {
+    changeRingingSelectedTitle.textContent = 'Select a pattern';
+    if (changeRingingDetailSubtitle) changeRingingDetailSubtitle.textContent = 'Stage • rows';
+    if (changeRingingFamilyEl) changeRingingFamilyEl.textContent = '—';
+    if (changeRingingStageEl) changeRingingStageEl.textContent = '—';
+    if (changeRingingRowsEl) changeRingingRowsEl.textContent = '—';
+    if (changeRingingDurationEl) changeRingingDurationEl.textContent = '—';
+    if (changeRingingCommentEl) changeRingingCommentEl.textContent = '';
+    if (changeRingingSelectionPill) changeRingingSelectionPill.textContent = '—';
+    if (changeRingingPlayButton) changeRingingPlayButton.disabled = true;
+    return;
+  }
+  const rowsLabel = pattern.rows ? pattern.rows.toLocaleString() : '—';
+  const subtitle = `${pattern.stage || '?'} bells • ${rowsLabel} rows`;
+  const durationSeconds = estimateChangeRingingDurationSeconds(
+    pattern,
+    changeRingingControlState.rowsPerMinute
+  );
+
+  changeRingingSelectedTitle.textContent = pattern.title || pattern.id;
+  if (changeRingingDetailSubtitle) changeRingingDetailSubtitle.textContent = subtitle;
+  if (changeRingingFamilyEl) changeRingingFamilyEl.textContent = pattern.family || '—';
+  if (changeRingingStageEl) changeRingingStageEl.textContent = `${pattern.stage || '?'} bells`;
+  if (changeRingingRowsEl) changeRingingRowsEl.textContent = rowsLabel;
+  if (changeRingingDurationEl) {
+    changeRingingDurationEl.textContent = formatDurationFromSeconds(durationSeconds);
+  }
+  if (changeRingingCommentEl) {
+    changeRingingCommentEl.textContent =
+      pattern.comment || pattern.metadata?.comment || pattern.sourceFile || '';
+  }
+  if (changeRingingSelectionPill) {
+    changeRingingSelectionPill.textContent = `${pattern.stage || '?'} bells`;
+  }
+  if (changeRingingPlayButton) changeRingingPlayButton.disabled = false;
+};
+
+const selectChangeRingingPattern = (patternId) => {
+  if (!patternId || patternId === changeRingingBrowserState.selectedId) return;
+  if (!changeRingingPatternLookup.has(patternId)) return;
+  changeRingingBrowserState.selectedId = patternId;
+  renderChangeRingingList();
+  renderChangeRingingDetails();
+};
+
+const updateChangeRingingValueLabel = (el, text) => {
+  if (el) {
+    el.textContent = text;
+  }
+};
+
+const bindChangeRingingRangeControl = (element, key, formatter, labelEl) => {
+  if (!element) return;
+  const formatValue =
+    typeof formatter === 'function'
+      ? formatter
+      : (value) => (Number.isFinite(value) ? value.toString() : '—');
+  const min = Number(element.min);
+  const max = Number(element.max);
+  const clampOptions = { fallback: changeRingingControlState[key] };
+  if (Number.isFinite(min)) clampOptions.min = min;
+  if (Number.isFinite(max)) clampOptions.max = max;
+  const apply = (raw) => {
+    const next = clampNumeric(raw, clampOptions);
+    changeRingingControlState[key] = next;
+    updateChangeRingingValueLabel(labelEl, formatValue(next));
+    renderChangeRingingDetails();
+  };
+  element.addEventListener('input', (event) => apply(event.target.value));
+  if (element.value === '' || element.value === undefined) {
+    element.value = changeRingingControlState[key];
+  }
+  apply(element.value);
+};
+
+const initChangeRingingPanel = () => {
+  if (!changeRingingPanelEl) return;
+  if (!changeRingingPatterns.length) {
+    if (changeRingingListEl) {
+      changeRingingListEl.innerHTML =
+        '<p class="change-ringing-empty">musicStructures dataset not loaded.</p>';
+    }
+    if (changeRingingPlayButton) changeRingingPlayButton.disabled = true;
+    return;
+  }
+
+  bindChangeRingingRangeControl(
+    changeRingingBaseFreqInput,
+    'baseFreq',
+    (value) => `${Math.round(value)} Hz`,
+    changeRingingBaseFreqValue
+  );
+  bindChangeRingingRangeControl(
+    changeRingingRpmInput,
+    'rowsPerMinute',
+    (value) => `${Math.round(value)} rows/min`,
+    changeRingingRpmValue
+  );
+  bindChangeRingingRangeControl(
+    changeRingingGainInput,
+    'gain',
+    (value) => `${value.toFixed(2)}`,
+    changeRingingGainValue
+  );
+  bindChangeRingingRangeControl(
+    changeRingingAccentGainInput,
+    'accentGain',
+    (value) => `×${value.toFixed(2)}`,
+    changeRingingAccentGainValue
+  );
+  bindChangeRingingRangeControl(
+    changeRingingPanSpreadInput,
+    'panSpread',
+    (value) => value.toFixed(2),
+    changeRingingPanValue
+  );
+
+  if (changeRingingWaveformSelect) {
+    changeRingingWaveformSelect.value = changeRingingControlState.waveform;
+    changeRingingWaveformSelect.addEventListener('change', (event) => {
+      changeRingingControlState.waveform = event.target.value || 'sine';
+      renderChangeRingingDetails();
+    });
+  }
+  if (changeRingingScaleSelect) {
+    changeRingingScaleSelect.value = changeRingingControlState.scale;
+    changeRingingScaleSelect.addEventListener('change', (event) => {
+      changeRingingControlState.scale = event.target.value || DEFAULT_CHANGE_RINGING_OPTIONS.scale;
+    });
+  }
+  if (changeRingingAccentModeSelect) {
+    changeRingingAccentModeSelect.value = changeRingingControlState.accentMode;
+    changeRingingAccentModeSelect.addEventListener('change', (event) => {
+      changeRingingControlState.accentMode = event.target.value || 'rowLead';
+    });
+  }
+
+  if (changeRingingSearchInput) {
+    changeRingingSearchInput.value = changeRingingBrowserState.search;
+    changeRingingSearchInput.addEventListener('input', (event) => {
+      changeRingingBrowserState.search = event.target.value || '';
+      renderChangeRingingList();
+    });
+  }
+  if (changeRingingListEl) {
+    changeRingingListEl.addEventListener('click', (event) => {
+      const source =
+        event.target instanceof Element ? event.target : event.target?.parentElement;
+      if (!source) return;
+      const target = source.closest('[data-pattern-id]');
+      if (!target) return;
+      selectChangeRingingPattern(target.dataset.patternId);
+    });
+  }
+
+  renderChangeRingingList();
+  renderChangeRingingDetails();
+};
 
 const isAudioContextRunning = () =>
   Boolean(audioEngine?.ctx && audioEngine.ctx.state === 'running');
@@ -4498,7 +4897,6 @@ const renderPresetList = (list, targetEl, type = 'audio') => {
 
 const renderPresetLibrary = () => {
   if (!presetAudioListEl || !presetSessionListEl) return;
-  applyDefaultOwnerPresetFilter();
 
   const filteredAudio = filterPresets(presetLibraryState.audio, { type: 'audio' });
   const filteredSessions = filterPresets(presetLibraryState.sessions, { type: 'sessions' });
@@ -4684,6 +5082,41 @@ const startAudioPresetTrack = async (presetKey, overrideParams = {}, options = {
     detail: detailText,
     parameters,
   };
+};
+
+const handleChangeRingingPlay = async () => {
+  const patternId = changeRingingBrowserState.selectedId;
+  if (!patternId) {
+    if (statusEl) statusEl.textContent = 'Select a change-ringing pattern first.';
+    return;
+  }
+  const overrides = sanitizeChangeRingingOptions({
+    ...changeRingingControlState,
+    patternId,
+  });
+  const pattern = changeRingingPatternLookup.get(overrides.patternId);
+  const label = pattern ? `🔔 ${pattern.title}` : 'Change-ringing bells';
+
+  try {
+    await startAudioPresetTrack('changeRinging', overrides, {
+      label,
+      source: 'changeRingingLibrary',
+      category: 'change-ringing',
+      userInitiated: true,
+    });
+    renderAudioTracks({
+      message: `Queued ${pattern?.title || overrides.patternId}.`,
+    });
+    if (statusEl) {
+      statusEl.textContent = `Playing ${pattern?.title || overrides.patternId}.`;
+    }
+  } catch (error) {
+    console.error('Failed to start change-ringing pattern', error);
+    if (statusEl) {
+      statusEl.textContent =
+        'Unable to start change-ringing pattern. Check console for details.';
+    }
+  }
 };
 
 const stopAudioTrackById = (trackId, reason = 'auto_stop') => {
@@ -5469,14 +5902,16 @@ audioMenu.addEventListener('change', () => {
 });
 visualMenu.addEventListener('change', updateVisualDescription);
 
+changeRingingPlayButton?.addEventListener('click', () => {
+  handleChangeRingingPlay();
+});
+
 presetSearchInput?.addEventListener('input', (event) => {
-  presetFilterArmed = true;
   presetLibraryState.filter = event.target.value || '';
   renderPresetLibrary();
 });
 
 btnClearPresetFilter?.addEventListener('click', () => {
-  presetFilterArmed = true;
   presetLibraryState.filter = '';
   if (presetSearchInput) {
     presetSearchInput.value = '';
@@ -5688,6 +6123,7 @@ updateAudioDescription();
 renderAudioParameterForm();
 updateVisualDescription();
 renderAudioTracks();
+initChangeRingingPanel();
 renderVisualTracks();
 setActiveWorkspace(WORKSPACES.STIMULATION);
 updateHeaderSummaries();

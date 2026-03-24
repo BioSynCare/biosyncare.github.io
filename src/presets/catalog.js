@@ -43,29 +43,14 @@ function rebuildMaps() {
   });
 }
 
-function mergeCollections(baseList = [], remoteList = []) {
-  if (!remoteList.length) return baseList;
-  const merged = new Map();
-  baseList.forEach((item) => merged.set(item.id, item));
-  remoteList.forEach((item) => merged.set(item.id, item));
-  return Array.from(merged.values());
-}
-
 async function mergeRemotePresets() {
   try {
     const [remoteAudio, remoteSessions] = await Promise.all([
       fetchFirebasePresets('audio'),
       fetchFirebasePresets('sessions'),
     ]);
-    if (remoteAudio.length) {
-      audioPresetsData.presets = mergeCollections(audioPresetsData.presets, remoteAudio);
-    }
-    if (remoteSessions.length) {
-      sessionPresetsData.sessions = mergeCollections(
-        sessionPresetsData.sessions,
-        remoteSessions
-      );
-    }
+    audioPresetsData.presets = remoteAudio;
+    sessionPresetsData.sessions = remoteSessions;
     rebuildMaps();
   } catch (error) {
     console.warn('[Presets] Failed to merge Firebase presets', error);
@@ -81,17 +66,16 @@ async function loadData() {
     fetchJson(sessionUrl, { version: 0, generatedAt: null, sessions: [] }),
   ]);
 
-  if (!audio.presets || !audio.presets.length) {
-    console.warn('[Presets] Local audio preset catalog missing; no bundled presets available.');
-    audio.presets = [];
-  }
-  if (!sessions.sessions || !sessions.sessions.length) {
-    console.warn('[Presets] Local session preset catalog missing; no bundled presets available.');
-    sessions.sessions = [];
-  }
-
-  audioPresetsData = audio;
-  sessionPresetsData = sessions;
+  audioPresetsData = {
+    version: audio.version || 0,
+    generatedAt: audio.generatedAt || null,
+    presets: [],
+  };
+  sessionPresetsData = {
+    version: sessions.version || 0,
+    generatedAt: sessions.generatedAt || null,
+    sessions: [],
+  };
   rebuildMaps();
   await mergeRemotePresets();
 }
