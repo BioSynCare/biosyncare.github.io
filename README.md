@@ -1,5 +1,12 @@
 # biosyncare.github.io
 
+**This address now redirects to [biosyncare.com](https://biosyncare.com/)** (2026-12-13). The
+BioSynCare Lab dashboard that was here stays in this repository's history (last version `233c5ac`).
+
+The ontology files under `rdf/` and the namespace documents under `ont/` are still published,
+because other projects use their IRIs (for example `https://biosyncare.github.io/ont#`, the prior
+version of the biosyncarelab ontology).
+
 This repo holds a client-side webpage for neurosensory stimulation.
 
 ## Architecture
